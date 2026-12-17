@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate action.yml Marketplace metadata
+        shell: python
+        run: |
+          import pathlib, re
+          txt = pathlib.Path("action.yml").read_text(encoding="utf-8")
+          m_desc = re.search(r'^description:\s*"([^"]+)"', txt, re.M)
+          assert m_desc and len(m_desc.group(1)) <= 125
+          assert 'using: "composite"' in txt
+          assert 'icon: "shield"' in txt and 'color: "red"' in txt
+          print("ACTION_YML_OK")
+      - name: Create synthetic dirty and clean compliance fixtures
+        shell: python
+        run: |
+          import pathlib
+          pan = "-".join(["4111", "1111", "1111", "1111"])
+          ssn = "-".join(["123", "45", "6789"])
+          tok = "sk_" + "live_" + "SYNTHETIC9876543210ABCDEF"
+          dirty = pathlib.Path("_ci_dirty")
+          dirty.mkdir(exist_ok=True)
+          (dirty / "Checkout.kt").write_text(
+              "data class PatientCard(\n"
+              "    val id: String,\n"
+              "    val cardNumber: String,\n"
+              "    val passwordHash: String\n"
+              ")\n"
+              "fun handle(req: Req, user: User, span: Span, res: Res, metrics: Metrics) {\n"
+              "    logger.info(\"raw={}\", req.body)\n"
+              "    logger.info(\"u={}\", JSON.stringify(user))\n"
+              "    logger.info(\"email={}\", email)\n"
+              "    span.setAttribute(\"patient.diagnosis\", diagnosis)\n"
+              "    metrics.increment(\"ok\", email)\n"
+              "    val q = \"SELECT * FROM patients\"\n"
+              "    val url = \"https://api.example.com/v?ssn=\" + ssn\n"
+              "    res.setHeader(\"Cache-Control\", \"public, max-age=60\")\n"
+              f"    val p = \"{pan}\"\n"
+              f"    val s = \"{ssn}\"\n"
+              f"    val k = \"{tok}\"\n"
+              "}\n",
+              encoding="utf-8",
+          )
+          (dirty / "telemetry.py").write_text(
+              "sentry_sdk.init(dsn=DSN, send_default_pii=True)\n"
+              "def export_err(rows):\n"
+              "    writer = csv.writer(open('/tmp/patients.csv', 'w'))\n"
+              "    writer.writerow([row.patient_id, row.ssn])\n"
+              "    return jsonify(err=traceback.format_exc())\n",
+              encoding="utf-8",
+          )
+          clean = pathlib.Path("_ci_clean")
+          clean.mkdir(exist_ok=True)
+          non_luhn = "-".join(["4111", "1111", "1111", "1112"])
+          (clean / "SafeCheckout.kt").write_text(
+              "data class SafeAccount(val id: String, @JsonIgnore val passwordHash: String) {\n"
+              "    override fun toString() = \"SafeAccount(id=$id)\"\n"
+              "}\n"
+              "fun safeFlow(email: String, phone: String, span: Span, res: Res) {\n"
+              "    logger.info(\"hash={}\", sha256(email))\n"
+              "    span.setAttribute(\"user.phone\", redact(phone))\n"
+              f"    val orderRef = \"{non_luhn}\"\n"
+              "    val q = \"SELECT id, plan_tier FROM users WHERE id = ?\"\n"
+              "    res.setHeader(\"Cache-Control\", \"private, no-store\")\n"
+              "}\n",
+              encoding="utf-8",
+          )
+      - name: Run Action on dirty fixture (expect BLOCK + zero self-leakage)
+        id: dirty_run
+        uses: ./
+        with:
+          mode: workspace
+          path: _ci_dirty
+          sarif-file: _ci_dirty.sarif.json
+          fail-on-critical: "false"
+      - name: Assert dirty SARIF, self-redaction, and blocking exit
+        shell: python
+        env:
+          VERDICT: ${{ steps.dirty_run.outputs.verdict }}
+          CRIT: ${{ steps.dirty_run.outputs.critical-count }}
+          STDS: ${{ steps.dirty_run.outputs.standards-at-risk }}
+        run: |
+          import json, os, pathlib, subprocess, sys
+          assert os.environ["VERDICT"] == "BLOCK"
+          assert int(os.environ["CRIT"]) >= 8
+          assert int(os.environ["STDS"]) == 4
+          raw_sarif = pathlib.Path("_ci_dirty.sarif.json").read_text(encoding="utf-8")
+          for forbidden in ("4111-1111-1111-1111", "123-45-6789", "SYNTHETIC9876543210"):
+              assert forbidden not in raw_sarif, f"Self-leakage detected: {forbidden}"
+          sarif = json.loads(raw_sarif)
+          assert sarif["version"] == "2.1.0"
+          rules = {r["ruleId"] for r in sarif["runs"][0]["results"]}
+          expected = {
+              "PW-LOG-RAW-BODY",
+              "PW-LOG-ENTITY-DUMP",
+              "PW-LOG-PII-FIELD",
+              "PW-OTEL-PII-ATTR",
+              "PW-SENTRY-USER-LEAK",
+              "PW-METRIC-HIGH-CARD-PII",
+              "PW-DTO-LOMBOK-TOSTRING",
+              "PW-DTO-JSON-EXPOSURE",
+              "PW-DTO-SELECT-STAR-USER",
+              "PW-ERR-STACK-ECHO",
+              "PW-EXPORT-PLAINTEXT-PII",
+              "PW-URL-QUERY-PII",
+              "PW-CACHE-PII-RESPONSE",
+              "PW-LIT-LUHN-PAN",
+              "PW-LIT-SSN-TAXID",
+              "PW-LIT-AUTH-CRED",
+          }
+          assert expected <= rules, f"Missing rules: {expected - rules}"
+          env = dict(os.environ)
+          env.update({"PW_MODE": "workspace", "PW_PATH": "_ci_dirty", "PW_FAIL_ON_CRITICAL": "true", "PW_SARIF_FILE": "_ci_block.sarif.json"})
+          proc = subprocess.run([sys.executable, "src/gate.py"], env=env, capture_output=True, text=True)
+          assert proc.returncode == 1
+          print("DIRTY_RED_SELF_REDACT_OK", len(rules))
+      - name: Run Action on clean fixture (expect PASS)
+        id: clean_run
+        uses: ./
+        with:
+          mode: workspace
+          path: _ci_clean
+          sarif-file: _ci_clean.sarif.json
+          fail-on-critical: "true"
+      - name: Assert clean PASS verdict
+        shell: python
+        env:
+          VERDICT: ${{ steps.clean_run.outputs.verdict }}
+          CNT: ${{ steps.clean_run.outputs.findings-count }}
+        run: |
+          import os
+          assert os.environ["VERDICT"] == "PASS" and int(os.environ["CNT"]) == 0
+          print("CLEAN_GREEN_CHECK_OK")

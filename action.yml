@@ -1,0 +1,67 @@
+name: "PiiWeir PII, HIPAA & PCI Compliance Gate"
+author: "Past Light"
+description: "100% offline PII, GDPR, HIPAA & PCI-DSS data-flow and log leak gate with Luhn PAN validation and SARIF 2.1.0."
+
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  mode:
+    description: "Scan mode: diff (git diff against base-ref) or workspace (scan all supported source files under path)."
+    required: false
+    default: "diff"
+  path:
+    description: "Target directory or file path to audit."
+    required: false
+    default: "."
+  base-ref:
+    description: "Base git ref for diff mode. Defaults to GITHUB_BASE_REF, origin/main, or HEAD~1."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Output path for self-redacted SARIF 2.1.0 report."
+    required: false
+    default: "piiweir.sarif.json"
+  fail-on-critical:
+    description: "Fail the workflow step when CRITICAL compliance leaks are detected (true or false)."
+    required: false
+    default: "true"
+  write-summary:
+    description: "Write a self-redacted Markdown compliance report to GITHUB_STEP_SUMMARY (true or false)."
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "Audit verdict: PASS, WARN, or BLOCK."
+    value: ${{ steps.audit.outputs.verdict }}
+  findings-count:
+    description: "Total active compliance findings."
+    value: ${{ steps.audit.outputs.findings-count }}
+  critical-count:
+    description: "Number of CRITICAL blocking findings."
+    value: ${{ steps.audit.outputs.critical-count }}
+  standards-at-risk:
+    description: "Count of compliance standards (GDPR/HIPAA/PCI-DSS/SOC2) with active findings."
+    value: ${{ steps.audit.outputs.standards-at-risk }}
+  sarif-file:
+    description: "Path to the generated self-redacted SARIF 2.1.0 file."
+    value: ${{ steps.audit.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: audit
+      shell: python
+      env:
+        PW_MODE: ${{ inputs.mode }}
+        PW_PATH: ${{ inputs.path }}
+        PW_BASE_REF: ${{ inputs.base-ref }}
+        PW_SARIF_FILE: ${{ inputs.sarif-file }}
+        PW_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
+        PW_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        import os, runpy
+        script = os.path.join(os.environ["GITHUB_ACTION_PATH"], "src", "gate.py")
+        runpy.run_path(script, run_name="__main__")
